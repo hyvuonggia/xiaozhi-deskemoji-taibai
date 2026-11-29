@@ -7,6 +7,7 @@
 #include <atomic>
 #include "esp_log.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "board_config.h"
 #include "lvgl.h"
 
@@ -70,6 +71,13 @@ static bool bus_lines_idle() {
            gpio_get_level(DISPLAY_I2C_SCL_PIN) == 1;
 }
 
+static void unwedge_display_bus() {
+    i2c_master_bus_handle_t bus = nullptr;
+    if (i2c_master_get_bus_handle(I2C_NUM_0, &bus) == ESP_OK && bus != nullptr) {
+        i2c_master_bus_reset(bus);
+    }
+}
+
 static std::atomic<bool> recovering{false};
 static std::atomic<bool> frame_dirty{false};
 static std::atomic<uint32_t> draw_req{0}, draw_ok{0}, draw_err{0};
@@ -88,18 +96,20 @@ static esp_err_t panel_draw_bitmap(esp_lcd_panel_t *panel, int xs, int ys, int x
     }
     draw_req.fetch_add(1);
     if (recovering.load() || !bus_lines_idle()) {
-        // Wedged bus: skip the frame, finish the flush, stay alive. Throttled log.
-        static int held_drops = 0;
-        if (++held_drops % 50 == 1) {
-            ESP_LOGW(TAG, "bus held, dropping frame (x%d)", held_drops);
+        unwedge_display_bus();
+        if (!bus_lines_idle()) {
+            static int held_drops = 0;
+            if (++held_drops % 50 == 1) {
+                ESP_LOGW(TAG, "bus held, dropping frame (x%d)", held_drops);
+            }
+            draw_err.fetch_add(1);
+            frame_dirty.store(true);
+            lv_display_t *disp = lv_display_get_default();
+            if (disp != nullptr) {
+                lv_disp_flush_ready(disp);
+            }
+            return ESP_OK;
         }
-        draw_err.fetch_add(1);
-        frame_dirty.store(true);
-        lv_display_t *disp = lv_display_get_default();
-        if (disp != nullptr) {
-            lv_disp_flush_ready(disp);
-        }
-        return ESP_OK;
     }
     xs += p->x_gap;
     xe += p->x_gap;
@@ -112,6 +122,10 @@ static esp_err_t panel_draw_bitmap(esp_lcd_panel_t *panel, int xs, int ys, int x
         // One immediate retry: transient bus noise usually passes on the second try.
         bool ok = false;
         for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+            if (attempt > 0) {
+                unwedge_display_bus();
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
             if (send_cmd(p, 0xB0 | page) != ESP_OK) continue;
             int column = xs + COLUMN_OFFSET;
             if (send_cmd(p, column & 0x0F) != ESP_OK) continue;
@@ -121,13 +135,8 @@ static esp_err_t panel_draw_bitmap(esp_lcd_panel_t *panel, int xs, int ys, int x
             ok = true;
         }
         if (!ok) {
-            // A dead frame must never wedge LVGL: the port only marks a flush done via
-            // on_color_trans_done, which the panel-I/O layer skips on error, and the
-            // port ignores draw_bitmap's return code. So finish the flush here ourselves
-            // (dropping this one frame) instead of leaving disp->flushing == 1 forever -
-            // that used to freeze taskLVGL holding the LVGL mutex and kill mic, servo
-            // and the state machine along with the screen.
-            ESP_LOGW(TAG, "page %d failed, dropping frame", page);
+            ESP_LOGW(TAG, "page %d failed, recovering bus", page);
+            unwedge_display_bus();
             frame_dirty.store(true);  // the glass now shows a half frame: repaint soon
             draw_err.fetch_add(1);
             lv_display_t *disp = lv_display_get_default();
